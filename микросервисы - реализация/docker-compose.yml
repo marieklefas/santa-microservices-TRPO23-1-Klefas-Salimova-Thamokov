@@ -1,0 +1,109 @@
+name: secret-santa
+
+x-service: &service
+  build: &build
+    context: .
+  restart: unless-stopped
+  depends_on:
+    postgres: { condition: service_healthy }
+    rabbitmq: { condition: service_healthy }
+
+x-env: &env
+  RABBITMQ_URL: amqp://santa:santa@rabbitmq:5672/
+
+services:
+  # ---------- инфраструктура ----------
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: santa
+      POSTGRES_PASSWORD: santa
+    volumes:
+      - ./infra/create-databases.sql:/docker-entrypoint-initdb.d/create-databases.sql:ro
+      - pgdata:/var/lib/postgresql/data
+    ports: ["5433:5432"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "santa"]
+      interval: 3s
+      retries: 20
+
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    environment:
+      RABBITMQ_DEFAULT_USER: santa
+      RABBITMQ_DEFAULT_PASS: santa
+    ports: ["15672:15672"]   # веб-интерфейс: http://localhost:15672 (santa / santa)
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      retries: 20
+
+  # ---------- наши сервисы ----------
+  api-gateway:
+    build: { <<: *build, args: { SERVICE: services/api-gateway } }
+    restart: unless-stopped
+    environment:
+      GROUP_SERVICE_URL: http://group-service:8080
+      DRAW_SERVICE_URL: http://draw-service:8080
+      ORDER_SERVICE_URL: http://order-service:8080
+    ports: ["8080:8080"]     # единственная точка входа для клиента
+
+  group-service:
+    <<: *service
+    build: { <<: *build, args: { SERVICE: services/group-service } }
+    environment:
+      <<: *env
+      DATABASE_URL: postgresql://santa:santa@postgres:5432/group_db
+
+  draw-service:
+    <<: *service
+    build: { <<: *build, args: { SERVICE: services/draw-service } }
+    environment:
+      <<: *env
+      DATABASE_URL: postgresql://santa:santa@postgres:5432/draw_db
+
+  payment-service:
+    <<: *service
+    build: { <<: *build, args: { SERVICE: services/payment-service } }
+    environment:
+      DATABASE_URL: postgresql://santa:santa@postgres:5432/payment_db
+      PAYMENT_PROVIDER_URL: http://payment-provider:8080
+
+  order-service:
+    <<: *service
+    build: { <<: *build, args: { SERVICE: services/order-service } }
+    environment:
+      <<: *env
+      DATABASE_URL: postgresql://santa:santa@postgres:5432/order_db
+      PAYMENT_SERVICE_URL: http://payment-service:8080
+      GROUP_SERVICE_URL: http://group-service:8080
+      MARKETPLACE_URL: http://marketplace:8080
+      MARKETPLACE_WEBHOOK_SECRET: webhook-secret
+      RETRY_DELAYS: "1,5,30"          # бизнес-правило 7
+      HOLD_TIMEOUT_SECONDS: "1800"    # бизнес-правило 5
+    ports: ["8083:8080"]     # открыт только для демонстрации сбоя 2 (/internal/debug/...)
+
+  notification-service:
+    <<: *service
+    build: { <<: *build, args: { SERVICE: services/notification-service } }
+    environment:
+      <<: *env
+      DATABASE_URL: postgresql://santa:santa@postgres:5432/notification_db
+      CHANNELS_DOWN: ""               # например TELEGRAM, чтобы показать повторную отправку
+
+  # ---------- эмуляторы внешних систем ----------
+  payment-provider:
+    build: { <<: *build, args: { SERVICE: emulators/payment-provider } }
+    restart: unless-stopped
+    ports: ["8092:8080"]
+
+  marketplace:
+    build: { <<: *build, args: { SERVICE: emulators/marketplace } }
+    restart: unless-stopped
+    environment:
+      WEBHOOK_URL: http://order-service:8080/webhooks/marketplace
+      WEBHOOK_SECRET: webhook-secret
+    ports: ["8091:8080"]
+
+volumes:
+  pgdata:

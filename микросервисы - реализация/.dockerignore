@@ -1,0 +1,5 @@
+docs
+scripts
+*.docx
+*.zip
+**/__pycache__
